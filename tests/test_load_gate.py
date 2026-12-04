@@ -1,0 +1,209 @@
+import importlib.machinery, importlib.util, json, os, subprocess, sys, tempfile, time, unittest
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent.parent / "bin"
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(BIN / name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+lg = load("load-gate")
+orph = load("orphan-scan")
+
+
+def run(*args, env=None, timeout=60):
+    e = {**os.environ, "LOAD_GATE_DIR": tempfile.mkdtemp(), **(env or {})}
+    return subprocess.run([sys.executable, str(BIN / "load-gate"), *args], capture_output=True, text=True, env=e, timeout=timeout)
+
+
+class Gate(unittest.TestCase):
+    def test_open_when_resources_ok(self):
+        self.assertIsNone(lg.gate(min_free=20, load_factor=2, free=50, load=1, ncpu=4))
+
+    def test_closed_by_load(self):
+        self.assertIn("load", lg.gate(min_free=20, load_factor=1, free=50, load=9, ncpu=4))
+
+    def test_closed_by_memory(self):
+        self.assertIn("free memory", lg.gate(min_free=20, load_factor=3, free=5, load=1, ncpu=4))
+
+    def test_unknown_memory_does_not_block(self):
+        orig = lg.mem_free_pct
+        lg.mem_free_pct = lambda: None
+        try:
+            self.assertIsNone(lg.gate(min_free=20, load_factor=3, load=0, ncpu=4))
+        finally:
+            lg.mem_free_pct = orig
+
+
+class Fairness(unittest.TestCase):
+    def test_project_with_fewer_slots_goes_first(self):
+        ts = [{"pid": 1, "project": "a", "ts": 1.0}, {"pid": 2, "project": "b", "ts": 2.0}]
+        self.assertEqual(lg.order(ts, {"a": 2})[0]["project"], "b")
+
+    def test_oldest_first_on_tie(self):
+        ts = [{"pid": 2, "project": "b", "ts": 2.0}, {"pid": 1, "project": "a", "ts": 1.0}]
+        self.assertEqual(lg.order(ts, {})[0]["pid"], 1)
+
+
+class Slots(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        os.environ["LOAD_GATE_DIR"] = self.d
+        os.environ["LOAD_GATE_SLOTS_DEMO"] = "1"
+
+    def tearDown(self):
+        os.environ.pop("LOAD_GATE_DIR"); os.environ.pop("LOAD_GATE_SLOTS_DEMO")
+
+    def test_second_taker_gets_none_until_released(self):
+        fd = lg.try_slot(self.d, "demo", {"pid": 1, "project": "p"})
+        self.assertIsNotNone(fd)
+        child = subprocess.run([sys.executable, "-c",
+                                "import fcntl,os,sys;fd=os.open(sys.argv[1],os.O_RDWR);\ntry:\n fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);print('got')\nexcept OSError:\n print('busy')",
+                                lg.slot_path(self.d, "demo", 0)], capture_output=True, text=True)
+        self.assertEqual(child.stdout.strip(), "busy")
+        os.close(fd)
+        self.assertIsNotNone(lg.try_slot(self.d, "demo", {"pid": 1, "project": "p"}))
+
+    def test_in_use_reports_holder(self):
+        fd = lg.try_slot(self.d, "demo", {"pid": 7, "project": "proj"})
+        info = lg.in_use(self.d, "demo")[0][1]
+        os.close(fd)
+        self.assertEqual(info["project"], "proj")
+
+
+class Cli(unittest.TestCase):
+    def test_class_name_is_restricted(self):
+        for bad in ("../x", "a/b", "a b", "", "x;y"):
+            self.assertEqual(run("run", "--class", bad, "--no-gate", "--", "true").returncode, 2, bad)
+        self.assertEqual(run("run", "--class", "ok-class_1", "--no-gate", "--", "true").returncode, 0)
+
+    def test_exit_code_is_propagated(self):
+        self.assertEqual(run("run", "--class", "demo", "--no-gate", "--", "sh", "-c", "exit 3").returncode, 3)
+
+    def test_missing_command_is_usage_error(self):
+        self.assertEqual(run("run", "--class", "demo", "--no-gate").returncode, 2)
+
+    def test_timeout_returns_75_while_slot_is_busy(self):
+        d = tempfile.mkdtemp()
+        env = {"LOAD_GATE_DIR": d, "LOAD_GATE_SLOTS_DEMO": "1", "PYTHONUNBUFFERED": "1"}
+        holder = subprocess.Popen([sys.executable, str(BIN / "load-gate"), "run", "--class", "demo", "--no-gate", "--", "sleep", "20"],
+                                  env={**os.environ, **env})
+        try:
+            os.environ["LOAD_GATE_SLOTS_DEMO"] = "1"
+            deadline = time.time() + 10
+            while time.time() < deadline and not any(i for _, i in lg.in_use(d, "demo")):
+                time.sleep(0.1)
+            os.environ.pop("LOAD_GATE_SLOTS_DEMO")
+            time.sleep(0.5)
+            r = subprocess.run([sys.executable, str(BIN / "load-gate"), "run", "--class", "demo", "--no-gate", "--timeout", "1", "--", "true"],
+                               env={**os.environ, **env}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 75, r.stderr)
+        finally:
+            holder.terminate(); holder.wait()
+
+    def test_nested_runs_without_a_second_slot(self):
+        r = run("run", "--class", "demo", "--no-gate", "--", sys.executable, str(BIN / "load-gate"), "run", "--class", "demo", "--", "echo", "inner")
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("inner", r.stdout)
+
+    def test_status_runs(self):
+        r = run("status")
+        self.assertEqual(r.returncode, 0); self.assertIn("browser:", r.stdout)
+
+    def test_shim_creates_executables(self):
+        d = tempfile.mkdtemp()
+        r = run("shim", d)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(os.access(os.path.join(d, "vitest"), os.X_OK))
+
+
+class Orphans(unittest.TestCase):
+    P = {"uid": os.getuid(), "pid": 10, "ppid": 1, "tty": "??", "age": 7200, "rss_mb": 100.0, "cpu": 0.0, "comm": "node", "cmd": "node server.js"}
+
+    def classify(self, p, **kw):
+        base = dict(cwd_fn=lambda pid: "/work/app", service_fn=lambda pid: False, me=999)
+        base.update(kw)
+        return orph.classify([p], **base)
+
+    def test_old_parentless_node_is_candidate(self):
+        self.assertEqual(len(self.classify(self.P)), 1)
+
+    def test_young_process_skipped(self):
+        self.assertEqual(self.classify({**self.P, "age": 60}), [])
+
+    def test_has_parent_or_tty_skipped(self):
+        self.assertEqual(self.classify({**self.P, "ppid": 500}), [])
+        self.assertEqual(self.classify({**self.P, "tty": "ttys001"}), [])
+
+    def test_unlisted_name_skipped(self):
+        self.assertEqual(self.classify({**self.P, "comm": "vim"}), [])
+
+    def test_service_and_excluded_skipped(self):
+        self.assertEqual(self.classify(self.P, service_fn=lambda pid: True), [])
+        self.assertEqual(self.classify(self.P, launchd={10}), [])
+        self.assertEqual(self.classify({**self.P, "cmd": "node docker-proxy"}), [])
+        self.assertEqual(self.classify(self.P, cwd_fn=lambda pid: "/srv/postgres"), [])
+
+    def test_other_users_skipped_unless_all_users(self):
+        other = {**self.P, "uid": 4242}
+        self.assertEqual(self.classify(other, uid=1000), [])
+        self.assertEqual(len(self.classify(other, uid=1000, all_users=True)), 1)
+        self.assertEqual(len(self.classify({**self.P, "uid": 1000}, uid=1000)), 1)
+
+    def test_names_match_exactly_or_with_version_suffix_only(self):
+        self.assertEqual(len(self.classify({**self.P, "comm": "python3.11"}, names=["python"])), 1)
+        self.assertEqual(len(self.classify({**self.P, "comm": "python3"}, names=["python"])), 1)
+        self.assertEqual(self.classify({**self.P, "comm": "node-exporter"}, names=["node"]), [])
+        self.assertEqual(self.classify({**self.P, "comm": "pythonista"}, names=["python"]), [])
+        self.assertEqual(self.classify({**self.P, "comm": "ffmpegx"}, names=["ffmpeg"]), [])
+
+    def test_systemd_service_cgroup_is_skipped(self):
+        orig = orph.in_systemd_service
+        orph.in_systemd_service = lambda pid: True
+        try:
+            self.assertEqual(self.classify(self.P), [])
+        finally:
+            orph.in_systemd_service = orig
+
+    def test_in_systemd_service_is_false_for_missing_pid(self):
+        self.assertFalse(orph.in_systemd_service(2 ** 22 + 99))
+
+    def test_never_lists_itself(self):
+        self.assertEqual(self.classify(self.P, me=10), [])
+
+    def test_parse_etime(self):
+        self.assertEqual(orph.parse_etime("1-02:03:04"), 86400 + 7384)
+        self.assertEqual(orph.parse_etime("05:10"), 310)
+
+    def test_cli_dry_run_exits_zero(self):
+        r = subprocess.run([sys.executable, str(BIN / "orphan-scan")], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0); self.assertIn("dry run", r.stdout)
+
+    def test_apply_skips_changed_process_and_logs(self):
+        log = os.path.join(tempfile.mkdtemp(), "l.tsv")
+        gone = ({**self.P, "pid": 2 ** 22 + 12345}, "x")
+        orph.apply([gone], wait=0, log=log)
+        self.assertIn("skipped", Path(log).read_text())
+
+
+class ExampleConfig(unittest.TestCase):
+    def test_example_values_match_code_defaults(self):
+        text = (BIN.parent / "examples" / "load-gate.example.conf").read_text()
+        vals = {}
+        for line in text.splitlines():
+            line = line.split("#")[0].strip()
+            if "=" in line:
+                k, v = line.split("=", 1); vals[k] = v
+        for cls, n in lg.CLASSES.items():
+            self.assertEqual(int(vals["LOAD_GATE_SLOTS_" + cls.upper()]), n, cls)
+        self.assertEqual(float(vals["LOAD_GATE_MIN_FREE"]), 25)
+        self.assertEqual(float(vals["LOAD_GATE_LOAD_FACTOR"]), 1.5)
+        self.assertEqual(float(vals["LOAD_GATE_TIMEOUT"]), 3600)
+
+
+if __name__ == "__main__":
+    unittest.main()

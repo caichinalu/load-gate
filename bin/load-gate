@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""load-gate: a global queue for heavy work (browsers, test runners, renders, audits).
+
+Slots are lock files taken with flock (the kernel frees them if the process dies).
+Fairness: every waiter leaves a ticket; only the best ticket (fewest slots in use by
+its project, then the oldest) may try to take a slot. A resource gate (load average and
+free memory) must also be open. Configuration: environment variables, see README.md.
+
+  load-gate run --class NAME [--timeout S] [--no-gate] -- COMMAND [ARGS...]
+  load-gate status
+  load-gate shim DIR      create wrapper scripts for common heavy tools
+"""
+import argparse, fcntl, json, os, random, re, signal, subprocess, sys, time
+
+CLASSES = {"browser": 2, "tests": 2, "render": 1, "lighthouse": 1}
+SHIMS = {"chrome-headless-shell": "browser", "playwright": "tests", "vitest": "tests", "lighthouse": "lighthouse"}
+EX_TIMEOUT = 75
+
+
+def env_f(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+def state_dir():
+    d = os.environ.get("LOAD_GATE_DIR") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "load-gate")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def slots(cls):
+    v = os.environ.get("LOAD_GATE_SLOTS_" + re.sub(r"\W", "_", cls).upper())
+    if v and v.isdigit() and int(v) > 0:
+        return int(v)
+    return CLASSES.get(cls, 1)
+
+
+def project():
+    p = os.environ.get("LOAD_GATE_PROJECT")
+    if p:
+        return p
+    d = os.getcwd()
+    c = d
+    while c != "/":
+        if os.path.exists(os.path.join(c, ".git")):
+            return os.path.basename(c)
+        c = os.path.dirname(c)
+    return os.path.basename(d) or "root"
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def mem_free_pct():
+    try:
+        out = subprocess.run(["memory_pressure"], capture_output=True, text=True, timeout=10).stdout
+        m = re.search(r"free percentage:\s*(\d+)%", out)
+        if m:
+            return float(m.group(1))
+    except Exception:
+        pass
+    try:
+        t = {}
+        for line in open("/proc/meminfo"):
+            k, v = line.split(":")
+            t[k] = int(v.split()[0])
+        return 100.0 * t["MemAvailable"] / t["MemTotal"]
+    except Exception:
+        return None  # unknown: do not block
+
+
+def gate(min_free=None, load_factor=None, free=None, load=None, ncpu=None):
+    """Return None if work may start, or the reason to wait."""
+    min_free = env_f("LOAD_GATE_MIN_FREE", 25) if min_free is None else min_free
+    load_factor = env_f("LOAD_GATE_LOAD_FACTOR", 1.5) if load_factor is None else load_factor
+    ncpu = ncpu or os.cpu_count() or 1
+    load = os.getloadavg()[0] if load is None else load
+    if load > load_factor * ncpu:
+        return "load %.1f > %.1f (%.1f x %d cores)" % (load, load_factor * ncpu, load_factor, ncpu)
+    free = mem_free_pct() if free is None else free
+    if free is not None and free < min_free:
+        return "free memory %.0f%% < %.0f%%" % (free, min_free)
+    return None
+
+
+def tickets(sd, cls):
+    d = os.path.join(sd, "queue", cls)
+    os.makedirs(d, exist_ok=True)
+    out = []
+    for f in os.listdir(d):
+        p = os.path.join(d, f)
+        try:
+            with open(p) as fh:
+                t = json.load(fh)
+        except Exception:
+            continue
+        if not alive(t.get("pid", 0)):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+            continue
+        out.append(t)
+    return out
+
+
+def slot_path(sd, cls, n):
+    p = os.path.join(sd, "slots", cls, "%d.lock" % n)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    return p
+
+
+def in_use(sd, cls):
+    """List of (n, info|None) per slot; None means free."""
+    out = []
+    for n in range(slots(cls)):
+        fd = os.open(slot_path(sd, cls, n), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            out.append((n, None))
+        except OSError:
+            try:
+                info = json.loads(os.pread(fd, 4096, 0).decode() or "{}")
+            except Exception:
+                info = {}
+            out.append((n, info))
+        finally:
+            os.close(fd)
+    return out
+
+
+def order(ts, used):
+    """Fair order: fewest slots held by the project first, then the oldest."""
+    return sorted(ts, key=lambda t: (used.get(t["project"], 0), t["ts"], t["pid"]))
+
+
+def used_by_project(sd, cls):
+    u = {}
+    for _, i in in_use(sd, cls):
+        if i:
+            u[i.get("project", "?")] = u.get(i.get("project", "?"), 0) + 1
+    return u
+
+
+def try_slot(sd, cls, info):
+    for n in range(slots(cls)):
+        fd = os.open(slot_path(sd, cls, n), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps(info).encode(), 0)
+        return fd
+    return None
+
+
+def acquire(cls, proj, cmd, timeout, use_gate=True, log=sys.stderr):
+    sd = state_dir()
+    td = os.path.join(sd, "queue", cls)
+    os.makedirs(td, exist_ok=True)
+    t0 = time.time()
+    tf = os.path.join(td, "%.6f-%d.json" % (t0, os.getpid()))
+    with open(tf, "w") as fh:
+        json.dump({"pid": os.getpid(), "project": proj, "ts": t0, "cmd": cmd}, fh)
+    wait, last = 0.2, None
+    try:
+        while True:
+            queue = order(tickets(sd, cls), used_by_project(sd, cls))
+            pos = next((i for i, t in enumerate(queue) if t["pid"] == os.getpid()), 0)
+            reason = None
+            if pos == 0:
+                reason = gate() if use_gate else None
+                if reason is None:
+                    fd = try_slot(sd, cls, {"pid": os.getpid(), "project": proj, "cmd": cmd, "ts": time.time()})
+                    if fd is not None:
+                        return fd, time.time() - t0
+                    reason = "no free slot"
+            msg = "[load-gate] %s/%s: position %d of %d in queue (%s)" % (
+                cls, proj, pos + 1, len(queue), reason or "another project's turn")
+            if msg != last:
+                print(msg, file=log, flush=True)
+                last = msg
+            if timeout and time.time() - t0 > timeout:
+                return None, time.time() - t0
+            time.sleep(wait * (0.8 + 0.4 * random.random()))
+            wait = min(wait * 1.5, 10.0)
+    finally:
+        try:
+            os.unlink(tf)
+        except OSError:
+            pass
+
+
+def cmd_run(a):
+    if not a.command:
+        print("missing command after --", file=sys.stderr)
+        return 2
+    cmd = a.command
+    if os.environ.get("LOAD_GATE_ACTIVE"):  # nested: a slot is already held
+        os.execvp(cmd[0], cmd)
+    timeout = a.timeout if a.timeout is not None else env_f("LOAD_GATE_TIMEOUT", 3600)
+    fd, waited = acquire(a.cls, project(), " ".join(cmd)[:200], timeout, not a.no_gate)
+    if fd is None:
+        print("[load-gate] timeout after %.0fs waiting for %s" % (waited, a.cls), file=sys.stderr)
+        return EX_TIMEOUT
+    env = dict(os.environ, LOAD_GATE_ACTIVE=a.cls)
+    try:
+        child = subprocess.Popen(cmd, env=env)
+    except OSError as e:
+        print("[load-gate] could not run: %s" % e, file=sys.stderr)
+        return 127
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda sg, fr: child.send_signal(sg))
+    rc = child.wait()
+    return rc if rc >= 0 else 128 - rc  # the fd closes on exit: the slot is freed
+
+
+def cmd_status(a):
+    sd = state_dir()
+    g = gate()
+    print("gate: %s | load %.1f/%d cores | free memory %s%%" % (
+        "OPEN" if g is None else "CLOSED (" + g + ")", os.getloadavg()[0], os.cpu_count() or 1, mem_free_pct()))
+    names = list(CLASSES)
+    base = os.path.join(sd, "slots")
+    if os.path.isdir(base):
+        names += [n for n in sorted(os.listdir(base)) if n not in names]
+    for c in names:
+        busy = [i for _, i in in_use(sd, c) if i is not None]
+        print("%s: %d/%d slots" % (c, len(busy), slots(c)))
+        for i in busy:
+            print("  RUNNING pid=%s project=%s for %ds: %s" % (
+                i.get("pid"), i.get("project"), time.time() - i.get("ts", time.time()), i.get("cmd", "")[:80]))
+        for k, t in enumerate(order(tickets(sd, c), used_by_project(sd, c)), 1):
+            print("  QUEUED #%d pid=%s project=%s waiting %ds: %s" % (
+                k, t["pid"], t["project"], time.time() - t["ts"], t.get("cmd", "")[:80]))
+    return 0
+
+
+SHIM_TXT = """#!/bin/sh
+# load-gate shim for %(n)s (class %(c)s)
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+CLEAN_PATH=$(printf %%s "$PATH" | tr ':' '\\n' | grep -vxF "$SELF_DIR" | paste -sd: -)
+REAL=$(PATH="$CLEAN_PATH" command -v %(n)s) || { echo "shim: real %(n)s not found" >&2; exit 127; }
+[ -n "$LOAD_GATE_OFF" ] && exec "$REAL" "$@"
+exec "%(gate)s" run --class %(c)s -- "$REAL" "$@"
+"""
+
+
+def cmd_shim(a):
+    os.makedirs(a.dir, exist_ok=True)
+    me = os.path.abspath(__file__)
+    for n, c in SHIMS.items():
+        p = os.path.join(a.dir, n)
+        with open(p, "w") as fh:
+            fh.write(SHIM_TXT % {"n": n, "c": c, "gate": me})
+        os.chmod(p, 0o755)
+        print("shim:", p)
+    print("To enable: export PATH=%s:$PATH  (LOAD_GATE_OFF=1 disables it)" % os.path.abspath(a.dir))
+    return 0
+
+
+CLASS_RE = re.compile(r"[\w-]+")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="load-gate")
+    sp = ap.add_subparsers(dest="c", required=True)
+    r = sp.add_parser("run")
+    r.add_argument("--class", dest="cls", required=True)
+    r.add_argument("--timeout", type=float)
+    r.add_argument("--no-gate", action="store_true", help="skip the load and memory check, keep the queue")
+    r.add_argument("command", nargs=argparse.REMAINDER)
+    sp.add_parser("status")
+    s = sp.add_parser("shim")
+    s.add_argument("dir")
+    a = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    if a.c == "run" and a.command and a.command[0] == "--":
+        a.command = a.command[1:]
+    if a.c == "run" and not CLASS_RE.fullmatch(a.cls):
+        print("invalid --class %r (only letters, digits, _ and -)" % a.cls, file=sys.stderr)
+        return 2
+    return {"run": cmd_run, "status": cmd_status, "shim": cmd_shim}[a.c](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
